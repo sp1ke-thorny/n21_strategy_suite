@@ -1,0 +1,9 @@
+       plt.plot(
+                delta_phi_scan,
+                bmse_ratio_scan,
+                linewidth=1,
+                alpha=0.25,
+                color="tab:red",
+                linestyle=line_style_for_strategy(result["strategy_id"]),
+                label="_nolegend_",
+            )
