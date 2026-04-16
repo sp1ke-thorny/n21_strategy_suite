@@ -299,32 +299,70 @@ def compute_feedback_average_bmse(
     initial_control_phase=0.0,
     min_span=math.pi,
     num_trajectories=1,
+    use_fixed_phi_nodes=False,
+    num_phi_nodes=None,
 ):
     """输入: 在线反馈策略定义、单个 delta_phi 以及轨迹采样预算。
     作用: 在固定 delta_phi 下重复运行多条真实测量轨迹, 用它们最终平方误差的平均值
     作为该点的经验 BMSE。
     输出: 返回包含平均 BMSE、单条代表性轨迹和全部轨迹误差样本的字典。
     """
-    bmse_samples = np.empty(num_trajectories, dtype=float)
     representative_result = None
-    representative_index = num_trajectories // 2
+    bmse_samples = np.empty(num_trajectories, dtype=float)
 
-    for trajectory_index in range(num_trajectories):
-        # Online variance reduction: stratified Gaussian quantiles are symmetric about zero,
-        # so this gives stratified sampling and antithetic pairs at the same time.
-        phi_true_standard_sample = NormalDist().inv_cdf((trajectory_index + 0.5) / num_trajectories)
-        trajectory_result = simulate_feedback_control_phases(
-            measurement_sizes,
-            delta_phi_value,
-            num_points=num_points,
-            random_seed=random_seed + trajectory_index,
-            initial_control_phase=initial_control_phase,
-            phi_true_standard_sample=phi_true_standard_sample,
-            min_span=min_span,
-        )
-        bmse_samples[trajectory_index] = trajectory_result["bmse_trajectory"]
-        if trajectory_index == representative_index:
-            representative_result = trajectory_result
+    if use_fixed_phi_nodes:
+        if num_phi_nodes is None:
+            raise ValueError("num_phi_nodes must be provided when use_fixed_phi_nodes=True")
+        if num_phi_nodes <= 0:
+            raise ValueError("num_phi_nodes must be positive")
+        if num_trajectories % num_phi_nodes != 0:
+            raise ValueError(
+                "num_trajectories must be divisible by num_phi_nodes when use_fixed_phi_nodes=True"
+            )
+
+        num_outcome_trajectories = num_trajectories // num_phi_nodes
+        representative_node_index = num_phi_nodes // 2
+        representative_outcome_index = num_outcome_trajectories // 2
+
+        for node_index in range(num_phi_nodes):
+            # Fixed Gaussian nodes: remove outer phi_true sampling noise while keeping outcome Monte Carlo.
+            phi_true_standard_sample = NormalDist().inv_cdf((node_index + 0.5) / num_phi_nodes)
+            for outcome_index in range(num_outcome_trajectories):
+                trajectory_index = node_index * num_outcome_trajectories + outcome_index
+                trajectory_result = simulate_feedback_control_phases(
+                    measurement_sizes,
+                    delta_phi_value,
+                    num_points=num_points,
+                    random_seed=random_seed + trajectory_index,
+                    initial_control_phase=initial_control_phase,
+                    phi_true_standard_sample=phi_true_standard_sample,
+                    min_span=min_span,
+                )
+                bmse_samples[trajectory_index] = trajectory_result["bmse_trajectory"]
+                if (
+                    node_index == representative_node_index
+                    and outcome_index == representative_outcome_index
+                ):
+                    representative_result = trajectory_result
+    else:
+        representative_index = num_trajectories // 2
+
+        for trajectory_index in range(num_trajectories):
+            # Online variance reduction: stratified Gaussian quantiles are symmetric about zero,
+            # so this gives stratified sampling and antithetic pairs at the same time.
+            phi_true_standard_sample = NormalDist().inv_cdf((trajectory_index + 0.5) / num_trajectories)
+            trajectory_result = simulate_feedback_control_phases(
+                measurement_sizes,
+                delta_phi_value,
+                num_points=num_points,
+                random_seed=random_seed + trajectory_index,
+                initial_control_phase=initial_control_phase,
+                phi_true_standard_sample=phi_true_standard_sample,
+                min_span=min_span,
+            )
+            bmse_samples[trajectory_index] = trajectory_result["bmse_trajectory"]
+            if trajectory_index == representative_index:
+                representative_result = trajectory_result
 
     return {
         "bmse": float(np.mean(bmse_samples)),
@@ -342,6 +380,8 @@ def compute_feedback_trajectory_bmse_scan(
     initial_control_phase=0.0,
     min_span=math.pi,
     num_trajectories=1,
+    use_fixed_phi_nodes=False,
+    num_phi_nodes=None,
 ):
     """输入: measurement_sizes 定义在线反馈使用的测量块序列, delta_phi_scan 是待评估的先验宽度数组,
     num_points / min_span 定义后验积分网格, random_seed 控制每个扫描点的随机轨迹可复现,
@@ -361,6 +401,8 @@ def compute_feedback_trajectory_bmse_scan(
             initial_control_phase=initial_control_phase,
             min_span=min_span,
             num_trajectories=num_trajectories,
+            use_fixed_phi_nodes=use_fixed_phi_nodes,
+            num_phi_nodes=num_phi_nodes,
         )
         bmse_scan[scan_index] = average_result["bmse"]
 

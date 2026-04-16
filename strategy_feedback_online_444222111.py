@@ -22,6 +22,8 @@ TARGET_NUM_POINTS_FINAL = 3001
 SCAN_NUM_POINTS = 801
 RANDOM_SEED = 7
 NUM_TRAJECTORIES = 2000
+USE_FIXED_PHI_NODES = True
+NUM_PHI_NODES = 50
 
 
 def format_outcome(value):
@@ -37,6 +39,8 @@ def main():
         random_seed=RANDOM_SEED,
         initial_control_phase=CONTROL_PHASES_INITIAL[0],
         num_trajectories=NUM_TRAJECTORIES,
+        use_fixed_phi_nodes=USE_FIXED_PHI_NODES,
+        num_phi_nodes=NUM_PHI_NODES,
     )
     simulated = average_target["representative_result"]
 
@@ -54,6 +58,8 @@ def main():
         random_seed=RANDOM_SEED,
         initial_control_phase=CONTROL_PHASES_INITIAL[0],
         num_trajectories=NUM_TRAJECTORIES,
+        use_fixed_phi_nodes=USE_FIXED_PHI_NODES,
+        num_phi_nodes=NUM_PHI_NODES,
     )
 
     output_path = DATA_DIR / f"{STRATEGY_ID}.npz"
@@ -75,7 +81,14 @@ def main():
 
     print(f"Saved {output_path}")
     print(f"{STRATEGY_LABEL} averaged BMSE = {average_target['bmse']:.6f}")
-    print(f"Averaged over {NUM_TRAJECTORIES} trajectories at delta_phi = {DELTA_PHI_TARGET:.3f}")
+    if USE_FIXED_PHI_NODES:
+        print(
+            f"Averaged over {NUM_PHI_NODES} fixed phi nodes x "
+            f"{NUM_TRAJECTORIES // NUM_PHI_NODES} outcome trajectories "
+            f"at delta_phi = {DELTA_PHI_TARGET:.3f}"
+        )
+    else:
+        print(f"Averaged over {NUM_TRAJECTORIES} trajectories at delta_phi = {DELTA_PHI_TARGET:.3f}")
     print(f"Sampled phi_true = {format_phase(simulated['phi_true'])}")
     print("Outcomes = " + "".join(format_outcome(value) for value in simulated["outcomes"]))
     print(f"Final phi_est = {format_phase(simulated['phi_estimates'][-1])}")

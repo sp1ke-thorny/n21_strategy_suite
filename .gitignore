@@ -1,0 +1,41 @@
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Virtual environments
+venv/
+.venv/
+env/
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/
+
+# Logs
+*.log
+
+# Output data
+
+
+# Scientific computing outputs
+
+*.npy
+
+
+# Figures
+figures_generated/
+plots_temp/
+*.png
+*.pdf
+
+# Temporary files
+tmp/
+temp/
