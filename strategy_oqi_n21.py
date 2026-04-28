@@ -17,6 +17,8 @@ USE_WARM_START = True
 
 
 def main():
+    """Evaluate, scan, and save the finite-N OQI baseline."""
+    # Evaluate the target prior width for fig1 and the summary BMSE.
     final_result = compute_oqi_scheme(
         N,
         DELTA_PHI_TARGET,
@@ -25,6 +27,7 @@ def main():
         tol=OQI_TOL,
     )
 
+    # Warm-start adjacent scan points to reduce repeated OQI iteration work.
     bmse_scan = np.empty_like(DELTA_PHI_SCAN)
     psi_warm = None
     for scan_index, delta_phi_value in enumerate(DELTA_PHI_SCAN):
@@ -42,6 +45,7 @@ def main():
 
     bmse_ratio_scan = np.sqrt(bmse_scan) / DELTA_PHI_SCAN
 
+    # Persist the shared schema consumed by the plotting script.
     output_path = DATA_DIR / f"{STRATEGY_ID}.npz"
     save_strategy_data(
         output_path,

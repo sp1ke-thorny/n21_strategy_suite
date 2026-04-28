@@ -11,7 +11,7 @@ from common import (
 STRATEGY_ID = "feedback_tree_444222111"
 STRATEGY_LABEL = "Feedback tree 4+4+4+2+2+2+1+1+1"
 TREE_MEASUREMENT_SIZES = np.array([4, 4, 4, 2, 2, 2, 1, 1, 1], dtype=float)
-# full tree 的节点总数为 1 + 2 + ... + 2**(num_steps - 1) = 2**num_steps - 1。
+# A full tree stores 1 + 2 + ... + 2**(num_steps - 1) control nodes.
 TREE_CONTROL_PHASES_INITIAL = np.zeros(2 ** TREE_MEASUREMENT_SIZES.size - 1, dtype=float)
 TREE_LEVEL_OFFSETS = 2 ** np.arange(TREE_MEASUREMENT_SIZES.size, dtype=int) - 1
 DELTA_PHI_TARGET = 0.7
@@ -33,6 +33,8 @@ LEGACY_CONTROL_PHASES = np.array([], dtype=float)
 
 
 def main():
+    """Optimize, scan, and save the full feedback-tree strategy."""
+    # Optimize all flattened tree node phases at the target prior width.
     optimized = optimize_tree_control_phases(
         TREE_MEASUREMENT_SIZES,
         TREE_CONTROL_PHASES_INITIAL,
@@ -49,6 +51,7 @@ def main():
         use_adam=USE_ADAM,
     )
 
+    # Reuse the optimized tree phases for the full prior-width scan.
     bmse_scan, bmse_ratio_scan = compute_tree_bmse_scan(
         TREE_MEASUREMENT_SIZES,
         optimized["control_phases_opt"],
@@ -56,6 +59,7 @@ def main():
         num_points=SCAN_NUM_POINTS,
     )
 
+    # Save both legacy linear fields and tree-specific metadata.
     output_path = DATA_DIR / f"{STRATEGY_ID}.npz"
     save_strategy_data(
         output_path,

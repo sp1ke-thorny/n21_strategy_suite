@@ -20,6 +20,8 @@ DELTA_PHI_SCAN = np.linspace(1e-3, 5.0, 801)
 
 
 def main():
+    """Optimize, scan, and save the single-GHZ baseline."""
+    # Optimize the single control phase at the target prior width.
     optimized = optimize_control_phases(
         MEASUREMENT_SIZES,
         CONTROL_PHASES_INITIAL,
@@ -34,6 +36,7 @@ def main():
         random_seed=7,
     )
 
+    # Reuse the optimized phase for the full prior-width scan.
     bmse_scan, bmse_ratio_scan = compute_bmse_scan(
         MEASUREMENT_SIZES,
         optimized["control_phases_opt"],
@@ -41,6 +44,7 @@ def main():
         num_points=1001,
     )
 
+    # Persist the shared schema consumed by the plotting script.
     output_path = DATA_DIR / f"{STRATEGY_ID}.npz"
     save_strategy_data(
         output_path,

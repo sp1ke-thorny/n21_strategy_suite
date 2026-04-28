@@ -21,10 +21,10 @@ TARGET_NUM_POINTS = 801
 TARGET_NUM_POINTS_FINAL = 3001
 SCAN_NUM_POINTS = 801
 RANDOM_SEED = 12345
-NUM_TRAJECTORIES = 2000
+NUM_TRAJECTORIES = 10000
 USE_FIXED_PHI_NODES = True
-NUM_PHI_NODES = 1000
-SCAN_N_JOBS = 1
+NUM_PHI_NODES = 10000
+SCAN_N_JOBS = 8
 
 
 def format_outcome(value):
@@ -33,6 +33,8 @@ def format_outcome(value):
 
 
 def main():
+    """Simulate, scan, and save the online feedback strategy."""
+    # Estimate empirical BMSE at the target prior width and keep one representative trajectory.
     average_target = compute_feedback_average_bmse(
         MEASUREMENT_SIZES,
         DELTA_PHI_TARGET,
@@ -42,10 +44,10 @@ def main():
         num_trajectories=NUM_TRAJECTORIES,
         use_fixed_phi_nodes=USE_FIXED_PHI_NODES,
         num_phi_nodes=NUM_PHI_NODES,
-        n_jobs=SCAN_N_JOBS,
     )
     simulated = average_target["representative_result"]
 
+    # Convert the representative online phases into the fixed-schema fig1 curve.
     final_result = compute_scheme(
         MEASUREMENT_SIZES,
         simulated["control_phases_opt"],
@@ -53,6 +55,7 @@ def main():
         num_points=TARGET_NUM_POINTS_FINAL,
     )
 
+    # Run the online Monte Carlo independently across the prior-width scan.
     scan_result = compute_feedback_trajectory_bmse_scan(
         MEASUREMENT_SIZES,
         DELTA_PHI_SCAN,
@@ -62,8 +65,10 @@ def main():
         num_trajectories=NUM_TRAJECTORIES,
         use_fixed_phi_nodes=USE_FIXED_PHI_NODES,
         num_phi_nodes=NUM_PHI_NODES,
+        n_jobs=SCAN_N_JOBS,
     )
 
+    # Persist the shared schema consumed by the plotting script.
     output_path = DATA_DIR / f"{STRATEGY_ID}.npz"
     save_strategy_data(
         output_path,
