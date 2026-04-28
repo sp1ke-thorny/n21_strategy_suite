@@ -13,6 +13,7 @@ DELTA_PHI_TARGET = 0.7
 DELTA_PHI_SCAN = np.linspace(1e-3, 5.0, 801)#resolution
 OQI_MAX_ITER = 80
 OQI_TOL = 1e-11
+USE_WARM_START = True
 
 
 def main():
@@ -25,7 +26,7 @@ def main():
     )
 
     bmse_scan = np.empty_like(DELTA_PHI_SCAN)
-    # psi_warm = None
+    psi_warm = None
     for scan_index, delta_phi_value in enumerate(DELTA_PHI_SCAN):
         scan_result = compute_oqi_scheme(
             N,
@@ -33,9 +34,10 @@ def main():
             num_points=801,
             max_iter=OQI_MAX_ITER,
             tol=OQI_TOL,
-            # psi_init=psi_warm,
+            psi_init=psi_warm if USE_WARM_START else None,
         )
-        # psi_warm = scan_result["psi_opt"]
+        if USE_WARM_START:
+            psi_warm = scan_result["psi_opt"]
         bmse_scan[scan_index] = scan_result["bmse"]
 
     bmse_ratio_scan = np.sqrt(bmse_scan) / DELTA_PHI_SCAN

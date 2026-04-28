@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import itertools
 import math
+from concurrent.futures import ProcessPoolExecutor
 from functools import lru_cache
 from pathlib import Path
 from statistics import NormalDist
@@ -206,39 +207,31 @@ def sample_measurement_outcome(
     return 1.0 if rng.random() < p_plus else -1.0
 
 
+@lru_cache(maxsize=None)
+def _standard_normal_quantiles(num_samples):
+    """Return fixed midpoint Gaussian quantiles for variance-reduced sampling."""
+    if num_samples <= 0:
+        raise ValueError("num_samples must be positive")
 
-def simulate_feedback_control_phases(
+    normal = NormalDist()
+    return np.array(
+        [normal.inv_cdf((sample_index + 0.5) / num_samples) for sample_index in range(num_samples)],
+        dtype=float,
+    )
+
+
+def _simulate_feedback_control_phases_on_grid(
     measurement_sizes,
-    delta_phi_value,
+    phi_grid,
+    prior_density,
+    phi_true,
+    rng,
     *,
-    num_points,
-    random_seed,
     initial_control_phase=0.0,
-    phi_true_standard_sample=None,
-    min_span=math.pi,
 ):
-    """输入: measurement_sizes 定义 4+4+... 这类实际测量顺序, delta_phi_value 是设计点先验宽度,
-    num_points / min_span 定义后验积分网格, random_seed 控制整条反馈轨迹可复现,
-    initial_control_phase 是第一步手动指定的参考相位。
-    作用: 用一条随机测量轨迹在线生成整组控制相位, 第一步固定初值, 后续每一步都令
-    下一次测量参考相位最小化当前后验下的一步前瞻 BMSE。
-    输出: 返回包含 sampled phi_true、control_phases、outcomes、phi_estimates 和
-    posterior_final 的字典。
-    """
+    """Run one online feedback trajectory on a precomputed grid and prior."""
     measurement_sizes = np.asarray(measurement_sizes, dtype=float)
-    rng = np.random.default_rng(random_seed)
-    phi_grid = make_phi_grid(delta_phi_value, num_points, min_span=min_span)
-    current_density = normalized_prior(phi_grid, delta_phi_value)
-
-    phi_limit = float(np.max(np.abs(phi_grid)))
-    if phi_true_standard_sample is None:
-        phi_true = float(rng.normal(loc=0.0, scale=delta_phi_value))
-        while abs(phi_true) > phi_limit:
-            phi_true = float(rng.normal(loc=0.0, scale=delta_phi_value))
-    else:
-        # Online variance reduction: reuse the same standardized prior sample across nearby delta_phi values.
-        phi_true = float(delta_phi_value * phi_true_standard_sample)
-        phi_true = float(np.clip(phi_true, -phi_limit, phi_limit))
+    current_density = np.asarray(prior_density, dtype=float).copy()
 
     control_phases = np.empty(measurement_sizes.size, dtype=float)
     control_thetas = np.empty(measurement_sizes.size, dtype=float)
@@ -290,6 +283,42 @@ def simulate_feedback_control_phases(
     }
 
 
+def simulate_feedback_control_phases(
+    measurement_sizes,
+    delta_phi_value,
+    *,
+    num_points,
+    random_seed,
+    initial_control_phase=0.0,
+    phi_true_standard_sample=None,
+    min_span=math.pi,
+):
+    """Simulate one online feedback trajectory using the public compatibility API."""
+    measurement_sizes = np.asarray(measurement_sizes, dtype=float)
+    rng = np.random.default_rng(random_seed)
+    phi_grid = make_phi_grid(delta_phi_value, num_points, min_span=min_span)
+    prior_density = normalized_prior(phi_grid, delta_phi_value)
+
+    phi_limit = float(np.max(np.abs(phi_grid)))
+    if phi_true_standard_sample is None:
+        phi_true = float(rng.normal(loc=0.0, scale=delta_phi_value))
+        while abs(phi_true) > phi_limit:
+            phi_true = float(rng.normal(loc=0.0, scale=delta_phi_value))
+    else:
+        # Online variance reduction: reuse the same standardized prior sample across nearby delta_phi values.
+        phi_true = float(delta_phi_value * phi_true_standard_sample)
+        phi_true = float(np.clip(phi_true, -phi_limit, phi_limit))
+
+    return _simulate_feedback_control_phases_on_grid(
+        measurement_sizes,
+        phi_grid,
+        prior_density,
+        phi_true,
+        rng,
+        initial_control_phase=initial_control_phase,
+    )
+
+
 def compute_feedback_average_bmse(
     measurement_sizes,
     delta_phi_value,
@@ -302,17 +331,22 @@ def compute_feedback_average_bmse(
     use_fixed_phi_nodes=False,
     num_phi_nodes=None,
 ):
-    """输入: 在线反馈策略定义、单个 delta_phi 以及轨迹采样预算。
-    作用: 在固定 delta_phi 下重复运行多条真实测量轨迹, 用它们最终平方误差的平均值
-    作为该点的经验 BMSE。
-    输出: 返回包含平均 BMSE、单条代表性轨迹和全部轨迹误差样本的字典。
-    """
+    """Estimate empirical BMSE for one online-feedback prior width."""
+    measurement_sizes = np.asarray(measurement_sizes, dtype=float)
+    num_trajectories = int(num_trajectories)
+    if num_trajectories <= 0:
+        raise ValueError("num_trajectories must be positive")
+    phi_grid = make_phi_grid(delta_phi_value, num_points, min_span=min_span)
+    prior_density = normalized_prior(phi_grid, delta_phi_value)
+    phi_limit = float(np.max(np.abs(phi_grid)))
+
     representative_result = None
     bmse_samples = np.empty(num_trajectories, dtype=float)
 
     if use_fixed_phi_nodes:
         if num_phi_nodes is None:
             raise ValueError("num_phi_nodes must be provided when use_fixed_phi_nodes=True")
+        num_phi_nodes = int(num_phi_nodes)
         if num_phi_nodes <= 0:
             raise ValueError("num_phi_nodes must be positive")
         if num_trajectories % num_phi_nodes != 0:
@@ -323,20 +357,21 @@ def compute_feedback_average_bmse(
         num_outcome_trajectories = num_trajectories // num_phi_nodes
         representative_node_index = num_phi_nodes // 2
         representative_outcome_index = num_outcome_trajectories // 2
+        phi_true_standard_samples = _standard_normal_quantiles(num_phi_nodes)
 
         for node_index in range(num_phi_nodes):
             # Fixed Gaussian nodes: remove outer phi_true sampling noise while keeping outcome Monte Carlo.
-            phi_true_standard_sample = NormalDist().inv_cdf((node_index + 0.5) / num_phi_nodes)
+            phi_true = float(delta_phi_value * phi_true_standard_samples[node_index])
+            phi_true = float(np.clip(phi_true, -phi_limit, phi_limit))
             for outcome_index in range(num_outcome_trajectories):
                 trajectory_index = node_index * num_outcome_trajectories + outcome_index
-                trajectory_result = simulate_feedback_control_phases(
+                trajectory_result = _simulate_feedback_control_phases_on_grid(
                     measurement_sizes,
-                    delta_phi_value,
-                    num_points=num_points,
-                    random_seed=random_seed + trajectory_index,
+                    phi_grid,
+                    prior_density,
+                    phi_true,
+                    np.random.default_rng(random_seed + trajectory_index),
                     initial_control_phase=initial_control_phase,
-                    phi_true_standard_sample=phi_true_standard_sample,
-                    min_span=min_span,
                 )
                 bmse_samples[trajectory_index] = trajectory_result["bmse_trajectory"]
                 if (
@@ -346,19 +381,20 @@ def compute_feedback_average_bmse(
                     representative_result = trajectory_result
     else:
         representative_index = num_trajectories // 2
+        phi_true_standard_samples = _standard_normal_quantiles(num_trajectories)
 
         for trajectory_index in range(num_trajectories):
             # Online variance reduction: stratified Gaussian quantiles are symmetric about zero,
             # so this gives stratified sampling and antithetic pairs at the same time.
-            phi_true_standard_sample = NormalDist().inv_cdf((trajectory_index + 0.5) / num_trajectories)
-            trajectory_result = simulate_feedback_control_phases(
+            phi_true = float(delta_phi_value * phi_true_standard_samples[trajectory_index])
+            phi_true = float(np.clip(phi_true, -phi_limit, phi_limit))
+            trajectory_result = _simulate_feedback_control_phases_on_grid(
                 measurement_sizes,
-                delta_phi_value,
-                num_points=num_points,
-                random_seed=random_seed + trajectory_index,
+                phi_grid,
+                prior_density,
+                phi_true,
+                np.random.default_rng(random_seed + trajectory_index),
                 initial_control_phase=initial_control_phase,
-                phi_true_standard_sample=phi_true_standard_sample,
-                min_span=min_span,
             )
             bmse_samples[trajectory_index] = trajectory_result["bmse_trajectory"]
             if trajectory_index == representative_index:
@@ -369,6 +405,40 @@ def compute_feedback_average_bmse(
         "representative_result": representative_result,
         "bmse_samples": bmse_samples,
     }
+
+
+def _validate_n_jobs(n_jobs):
+    n_jobs = int(n_jobs)
+    if n_jobs < 1:
+        raise ValueError("n_jobs must be at least 1")
+    return n_jobs
+
+
+def _compute_feedback_scan_point(args):
+    (
+        scan_index,
+        delta_phi_value,
+        measurement_sizes,
+        num_points,
+        random_seed,
+        initial_control_phase,
+        min_span,
+        num_trajectories,
+        use_fixed_phi_nodes,
+        num_phi_nodes,
+    ) = args
+    average_result = compute_feedback_average_bmse(
+        measurement_sizes,
+        delta_phi_value,
+        num_points=num_points,
+        random_seed=random_seed,
+        initial_control_phase=initial_control_phase,
+        min_span=min_span,
+        num_trajectories=num_trajectories,
+        use_fixed_phi_nodes=use_fixed_phi_nodes,
+        num_phi_nodes=num_phi_nodes,
+    )
+    return scan_index, average_result["bmse"]
 
 
 def compute_feedback_trajectory_bmse_scan(
@@ -382,29 +452,38 @@ def compute_feedback_trajectory_bmse_scan(
     num_trajectories=1,
     use_fixed_phi_nodes=False,
     num_phi_nodes=None,
+    n_jobs=1,
 ):
-    """输入: measurement_sizes 定义在线反馈使用的测量块序列, delta_phi_scan 是待评估的先验宽度数组,
-    num_points / min_span 定义后验积分网格, random_seed 控制每个扫描点的随机轨迹可复现,
-    initial_control_phase 是第一步固定的参考相位。
-    作用: 对每个 delta_phi 都单独运行多条在线反馈真实测量轨迹, 用最终平方误差样本的平均值
-    作为该点的经验 BMSE。
-    输出: 返回包含 BMSE 扫描结果的字典。
-    """
+    """Scan online-feedback empirical BMSE over prior widths."""
+    measurement_sizes = np.asarray(measurement_sizes, dtype=float)
+    delta_phi_scan = np.asarray(delta_phi_scan, dtype=float)
+    n_jobs = _validate_n_jobs(n_jobs)
     bmse_scan = np.empty_like(delta_phi_scan, dtype=float)
 
-    for scan_index, delta_phi_value in enumerate(delta_phi_scan):
-        average_result = compute_feedback_average_bmse(
-            measurement_sizes,
+    scan_args = [
+        (
+            scan_index,
             float(delta_phi_value),
-            num_points=num_points,
-            random_seed=random_seed,
-            initial_control_phase=initial_control_phase,
-            min_span=min_span,
-            num_trajectories=num_trajectories,
-            use_fixed_phi_nodes=use_fixed_phi_nodes,
-            num_phi_nodes=num_phi_nodes,
+            measurement_sizes,
+            num_points,
+            random_seed,
+            initial_control_phase,
+            min_span,
+            num_trajectories,
+            use_fixed_phi_nodes,
+            num_phi_nodes,
         )
-        bmse_scan[scan_index] = average_result["bmse"]
+        for scan_index, delta_phi_value in enumerate(delta_phi_scan)
+    ]
+
+    if n_jobs == 1:
+        for scan_args_item in scan_args:
+            scan_index, bmse_value = _compute_feedback_scan_point(scan_args_item)
+            bmse_scan[scan_index] = bmse_value
+    else:
+        with ProcessPoolExecutor(max_workers=n_jobs) as executor:
+            for scan_index, bmse_value in executor.map(_compute_feedback_scan_point, scan_args):
+                bmse_scan[scan_index] = bmse_value
 
     bmse_ratio_scan = np.sqrt(bmse_scan) / delta_phi_scan
 
@@ -481,11 +560,7 @@ def _validate_tree_control_phases(tree_measurement_sizes, tree_control_phases):
 
 
 def compute_scheme(measurement_sizes, control_phases, delta_phi_value, *, num_points, min_span=math.pi):
-    """输入: measurement_sizes 和 control_phases 定义线性的“每层一个相位”
-    策略, delta_phi_value 是先验宽度, num_points / min_span 控制相位网格。
-    作用: 在贝叶斯均方误差目标下评估该线性策略。
-    输出: 返回包含 phi_plot, mse_phi, bmse 和 phi_est 的字典。
-    """
+    """Evaluate a fixed linear phase-control strategy under Bayesian MSE."""
     measurement_sizes = np.asarray(measurement_sizes, dtype=float)
     control_phases = np.asarray(control_phases, dtype=float)
 
@@ -530,14 +605,7 @@ def compute_tree_scheme(
     num_points,
     min_span=math.pi,
 ):
-    """输入: tree_measurement_sizes 是每层 GHZ 大小数组,
-    tree_control_phases 是扁平化后的 full tree 相位向量,
-    delta_phi_value 是先验宽度, num_points / min_span 定义相位网格。
-    作用: 评估 full feedback tree 策略, 即每条 branch 在每一步都使用由
-    测量前缀决定的 control phase。
-    输出: 返回包含 phi_plot, mse_phi, bmse, phi_est 和
-    tree_level_offsets 的字典。
-    """
+    """Evaluate a fixed full feedback-tree strategy under Bayesian MSE."""
     tree_measurement_sizes, tree_control_phases, level_offsets = _validate_tree_control_phases(
         tree_measurement_sizes,
         tree_control_phases,
@@ -585,11 +653,7 @@ def bmse_objective(
     num_points,
     min_span=math.pi,
 ):
-    """输入: measurement_sizes 和 control_phases 定义线性策略,
-    delta_phi_value 是先验宽度, num_points / min_span 定义积分网格。
-    作用: 将线性策略的表现封装成标量优化目标。
-    输出: 返回给定网格上的 BMSE 标量值。
-    """
+    """Return scalar BMSE for a fixed linear strategy."""
     return compute_scheme(
         measurement_sizes,
         control_phases,
@@ -607,11 +671,7 @@ def tree_bmse_objective(
     num_points,
     min_span=math.pi,
 ):
-    """输入: tree_measurement_sizes 和 tree_control_phases 定义 full tree
-    策略, delta_phi_value 是先验宽度, num_points / min_span 定义积分网格。
-    作用: 将 tree 策略的表现封装成标量优化目标。
-    输出: 返回给定网格上的 BMSE 标量值。
-    """
+    """Return scalar BMSE for a fixed full-tree strategy."""
     return compute_tree_scheme(
         tree_measurement_sizes,
         tree_control_phases,
@@ -715,11 +775,7 @@ def analytic_gradient(
     num_points,
     min_span=math.pi,
 ):
-    """输入: measurement_sizes 和 control_phases 定义线性策略,
-    delta_phi_value 是先验宽度, num_points / min_span 定义积分网格。
-    作用: 解析地计算 BMSE 对线性每层 control phase 的精确梯度。
-    输出: 返回与 control_phases 同 shape 的梯度数组。
-    """
+    """Compute the analytic BMSE gradient for a linear strategy."""
     measurement_sizes = np.asarray(measurement_sizes, dtype=float)
     control_phases = np.asarray(control_phases, dtype=float)
 
@@ -743,8 +799,7 @@ def analytic_gradient(
         phase_argument = size * (phi_grid[None, :] - control_phase)
 
         step_probabilities[step_index] = 0.5 * (1.0 + step_signs * np.cos(phase_argument))
-        # 对 Phi 求导: 0.5 * (1 + sign * cos(k * (phi - Phi))) 的导数为
-        # 0.5 * sign * k * sin(...)
+        # d/dPhi 0.5 * (1 + sign * cos(k * (phi - Phi))).
         step_probability_derivatives[step_index] = 0.5 * step_signs * size * np.sin(phase_argument)
 
     prefix_products = np.ones((num_steps + 1, num_branches, num_phi), dtype=float)
@@ -796,11 +851,7 @@ def tree_analytic_gradient(
     num_points,
     min_span=math.pi,
 ):
-    """输入: tree_measurement_sizes 和 tree_control_phases 定义 full tree
-    策略, delta_phi_value 是先验宽度, num_points / min_span 定义积分网格。
-    作用: 解析地计算 BMSE 对所有扁平 tree 节点相位的精确梯度。
-    输出: 返回与 tree_control_phases 同 shape 的梯度数组。
-    """
+    """Compute the analytic BMSE gradient for a full-tree strategy."""
     tree_measurement_sizes, tree_control_phases, level_offsets = _validate_tree_control_phases(
         tree_measurement_sizes,
         tree_control_phases,
@@ -895,13 +946,7 @@ def optimize_control_phases(
     gradient_method="analytic",
     min_span=math.pi,
 ):
-    """输入: measurement_sizes 和 control_phases_initial 定义线性策略,
-    delta_phi_target 是设计点先验宽度, 其余关键字参数控制网格规模、
-    优化器超参数、重启次数、梯度类型和可选的梯度裁剪。
-    作用: 用 Adam 或普通梯度下降最小化 BMSE, 从而优化线性 control phase。
-    输出: 返回最佳 restart 对应的结果字典, 包含 control_phases_initial,
-    control_phases_opt, phi_plot, mse_phi, bmse 和 bmse_history。
-    """
+    """Optimize linear control phases at one target prior width."""
     measurement_sizes = np.asarray(measurement_sizes, dtype=float)
     control_phases_initial = np.asarray(control_phases_initial, dtype=float)
     rng = np.random.default_rng(random_seed)
@@ -919,7 +964,7 @@ def optimize_control_phases(
         else:
             control_phases = rng.uniform(-math.pi, math.pi, size=control_phases_initial.size)
 
-        # 当前 restart 下 Adam 的一阶矩和二阶矩状态。
+        # Adam first and second moments for this restart.
         m = np.zeros_like(control_phases, dtype=float)
         v = np.zeros_like(control_phases, dtype=float)
         best_local_bmse = None
@@ -964,12 +1009,12 @@ def optimize_control_phases(
                     gradient = gradient * (gradient_clip_norm / gradient_norm)
 
             if use_adam:
-                # Adam 状态更新会累积梯度的一阶矩和二阶矩。
+                # Accumulate Adam moments.
                 m = adam_beta1 * m + (1.0 - adam_beta1) * gradient
                 v = adam_beta2 * v + (1.0 - adam_beta2) * (gradient ** 2)
 
                 t = iteration_index + 1
-                # 偏置修正用于补偿 Adam 矩从零初始化带来的系统偏差。
+                # Bias correction compensates for zero-initialized moments.
                 m_hat = m / (1.0 - adam_beta1 ** t)
                 v_hat = v / (1.0 - adam_beta2 ** t)
                 update = learning_rate * m_hat / (np.sqrt(v_hat) + adam_epsilon)
@@ -977,7 +1022,7 @@ def optimize_control_phases(
                 step_size = learning_rate / math.sqrt(iteration_index + 1.0)
                 update = step_size * gradient
 
-            # 每次更新后都将相位包裹回 [-pi, pi)。
+            # Keep phases inside the canonical interval after each update.
             control_phases = wrap_to_pi(control_phases - update)
 
         final_result = compute_scheme(
@@ -1023,13 +1068,7 @@ def optimize_tree_control_phases(
     gradient_method="analytic",
     min_span=math.pi,
 ):
-    """输入: tree_measurement_sizes 和 tree_control_phases_initial 定义
-    full tree 策略, delta_phi_target 是设计点先验宽度, 其余关键字参数控制
-    网格规模、优化器超参数、重启次数、梯度类型和可选的梯度裁剪。
-    作用: 用 Adam 或普通梯度下降最小化 BMSE, 从而优化所有 tree 节点相位。
-    输出: 返回最佳 restart 对应的结果字典, 包含 control_phases_initial,
-    control_phases_opt, phi_plot, mse_phi, bmse 和 bmse_history。
-    """
+    """Optimize all full-tree node phases at one target prior width."""
     tree_measurement_sizes, tree_control_phases_initial, _ = _validate_tree_control_phases(
         tree_measurement_sizes,
         tree_control_phases_initial,
@@ -1128,6 +1167,42 @@ def optimize_tree_control_phases(
     return best_result
 
 
+def _compute_bmse_scan_point(args):
+    (
+        scan_index,
+        delta_phi_value,
+        measurement_sizes,
+        control_phases,
+        num_points,
+        min_span,
+    ) = args
+    return scan_index, bmse_objective(
+        measurement_sizes,
+        control_phases,
+        delta_phi_value,
+        num_points=num_points,
+        min_span=min_span,
+    )
+
+
+def _compute_tree_bmse_scan_point(args):
+    (
+        scan_index,
+        delta_phi_value,
+        tree_measurement_sizes,
+        tree_control_phases,
+        num_points,
+        min_span,
+    ) = args
+    return scan_index, tree_bmse_objective(
+        tree_measurement_sizes,
+        tree_control_phases,
+        delta_phi_value,
+        num_points=num_points,
+        min_span=min_span,
+    )
+
+
 def compute_bmse_scan(
     measurement_sizes,
     control_phases,
@@ -1135,24 +1210,35 @@ def compute_bmse_scan(
     *,
     num_points,
     min_span=math.pi,
+    n_jobs=1,
 ):
-    """输入: measurement_sizes 和 control_phases 定义一个固定的线性策略,
-    delta_phi_scan 是待评估的先验宽度数组, num_points / min_span 定义每个
-    扫描点使用的积分网格。
-    作用: 在不重新优化相位的前提下, 评估同一个线性策略在多个先验宽度下的表现。
-    输出: 返回 (bmse_scan, bmse_ratio_scan), 其中 bmse_ratio_scan 为
-    sqrt(BMSE) / delta_phi。
-    """
+    """Scan a fixed linear strategy over prior widths."""
+    measurement_sizes = np.asarray(measurement_sizes, dtype=float)
+    control_phases = np.asarray(control_phases, dtype=float)
+    delta_phi_scan = np.asarray(delta_phi_scan, dtype=float)
+    n_jobs = _validate_n_jobs(n_jobs)
     bmse_scan = np.empty_like(delta_phi_scan, dtype=float)
 
-    for scan_index, delta_phi_value in enumerate(delta_phi_scan):
-        bmse_scan[scan_index] = bmse_objective(
+    scan_args = [
+        (
+            scan_index,
+            float(delta_phi_value),
             measurement_sizes,
             control_phases,
-            delta_phi_value,
-            num_points=num_points,
-            min_span=min_span,
+            num_points,
+            min_span,
         )
+        for scan_index, delta_phi_value in enumerate(delta_phi_scan)
+    ]
+
+    if n_jobs == 1:
+        for scan_args_item in scan_args:
+            scan_index, bmse_value = _compute_bmse_scan_point(scan_args_item)
+            bmse_scan[scan_index] = bmse_value
+    else:
+        with ProcessPoolExecutor(max_workers=n_jobs) as executor:
+            for scan_index, bmse_value in executor.map(_compute_bmse_scan_point, scan_args):
+                bmse_scan[scan_index] = bmse_value
 
     bmse_ratio_scan = np.sqrt(bmse_scan) / delta_phi_scan
     return bmse_scan, bmse_ratio_scan
@@ -1165,25 +1251,35 @@ def compute_tree_bmse_scan(
     *,
     num_points,
     min_span=math.pi,
+    n_jobs=1,
 ):
-    """输入: tree_measurement_sizes 和 tree_control_phases 定义一个固定的
-    tree 策略, delta_phi_scan 是待评估的先验宽度数组, num_points / min_span
-    定义每个扫描点使用的积分网格。
-    作用: 在不重新优化节点相位的前提下, 评估同一个 full tree 策略在多个
-    先验宽度下的表现。
-    输出: 返回 (bmse_scan, bmse_ratio_scan), 其中 bmse_ratio_scan 为
-    sqrt(BMSE) / delta_phi。
-    """
+    """Scan a fixed full-tree strategy over prior widths."""
+    tree_measurement_sizes = np.asarray(tree_measurement_sizes, dtype=float)
+    tree_control_phases = np.asarray(tree_control_phases, dtype=float)
+    delta_phi_scan = np.asarray(delta_phi_scan, dtype=float)
+    n_jobs = _validate_n_jobs(n_jobs)
     bmse_scan = np.empty_like(delta_phi_scan, dtype=float)
 
-    for scan_index, delta_phi_value in enumerate(delta_phi_scan):
-        bmse_scan[scan_index] = tree_bmse_objective(
+    scan_args = [
+        (
+            scan_index,
+            float(delta_phi_value),
             tree_measurement_sizes,
             tree_control_phases,
-            delta_phi_value,
-            num_points=num_points,
-            min_span=min_span,
+            num_points,
+            min_span,
         )
+        for scan_index, delta_phi_value in enumerate(delta_phi_scan)
+    ]
+
+    if n_jobs == 1:
+        for scan_args_item in scan_args:
+            scan_index, bmse_value = _compute_tree_bmse_scan_point(scan_args_item)
+            bmse_scan[scan_index] = bmse_value
+    else:
+        with ProcessPoolExecutor(max_workers=n_jobs) as executor:
+            for scan_index, bmse_value in executor.map(_compute_tree_bmse_scan_point, scan_args):
+                bmse_scan[scan_index] = bmse_value
 
     bmse_ratio_scan = np.sqrt(bmse_scan) / delta_phi_scan
     return bmse_scan, bmse_ratio_scan
@@ -1208,12 +1304,7 @@ def save_strategy_data(
     tree_control_phases_opt=None,
     tree_level_offsets=None,
 ):
-    """输入: output_path 是目标 .npz 文件路径, 必填关键字参数描述一条策略
-    结果在统一存储格式中的各字段, 可选的 tree_* 字段在存在时保存
-    full tree 专用元数据。
-    作用: 以向后兼容的压缩格式保存策略结果, 供画图和比较脚本统一读取。
-    输出: 无返回值。函数会把 .npz 文件写到 output_path。
-    """
+    """Save a strategy result using the shared backward-compatible .npz schema."""
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -1264,12 +1355,7 @@ def binomial_coefficients(n_qubits):
 
 
 def compute_css_scheme(n_qubits, delta_phi_value, *, num_points, min_span=math.pi):
-    """输入: n_qubits 是 CSS 的粒子数, delta_phi_value 是先验宽度,
-    num_points / min_span 定义相位网格。
-    作用: 在与其他策略相同的贝叶斯 MSE 指标下, 评估有限 N 的 CSS +
-    单象限 Jy 读出基准方案。
-    输出: 返回包含 phi_plot, mse_phi, bmse 和 phi_est 的字典。
-    """
+    """Evaluate the finite-N CSS benchmark under the shared Bayesian MSE metric."""
     phi_plot = make_phi_grid(delta_phi_value, num_points, min_span=min_span)
     prior_css = normalized_prior(phi_plot, delta_phi_value)
 
@@ -1367,13 +1453,7 @@ def compute_oqi_scheme(
     psi_init=None,
     min_span=math.pi,
 ):
-    """输入: n_qubits 是系统大小, delta_phi_value 是先验宽度,
-    num_points / min_span 定义相位网格, max_iter 和 tol 控制 OQI 迭代,
-    psi_init 可选地提供 warm start 初态。
-    作用: 运行有限 N 的 OQI 迭代, 然后在贝叶斯 MSE 指标下评估得到的估计器。
-    输出: 返回包含 phi_plot, mse_phi, bmse, psi_opt, L_opt 和
-    estimator_values 的字典。
-    """
+    """Run finite-N OQI iteration and evaluate the resulting estimator."""
     phi_plot = make_phi_grid(delta_phi_value, num_points, min_span=min_span)
     prior_oqi = normalized_prior(phi_plot, delta_phi_value)
 

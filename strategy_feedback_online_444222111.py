@@ -24,6 +24,7 @@ RANDOM_SEED = 12345
 NUM_TRAJECTORIES = 2000
 USE_FIXED_PHI_NODES = True
 NUM_PHI_NODES = 1000
+SCAN_N_JOBS = 1
 
 
 def format_outcome(value):
@@ -41,6 +42,7 @@ def main():
         num_trajectories=NUM_TRAJECTORIES,
         use_fixed_phi_nodes=USE_FIXED_PHI_NODES,
         num_phi_nodes=NUM_PHI_NODES,
+        n_jobs=SCAN_N_JOBS,
     )
     simulated = average_target["representative_result"]
 

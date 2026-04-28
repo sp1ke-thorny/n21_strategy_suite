@@ -3,9 +3,11 @@ import math
 
 import matplotlib.pyplot as plt
 import numpy as np
-from openpyxl import Workbook
 
 from common import DATA_DIR
+
+
+EXPORT_EXCEL = False
 
 
 def load_scalar(value):
@@ -51,6 +53,8 @@ def line_style_for_strategy(strategy_id):
 
 def save_plot_data_to_excel(strategy_results, data_dir):
     """Save the plotting data used by fig1 and fig2 into a single Excel workbook."""
+    from openpyxl import Workbook
+
     workbook = Workbook()
     summary_sheet = workbook.active
     summary_sheet.title = "summary"
@@ -106,7 +110,8 @@ def main():
     if not strategy_results:
         raise FileNotFoundError(f"No .npz files found in {DATA_DIR}")
 
-    save_plot_data_to_excel(strategy_results, DATA_DIR)
+    if EXPORT_EXCEL:
+        save_plot_data_to_excel(strategy_results, DATA_DIR)
 
     plt.figure(figsize=(10, 5.8))
     for result in strategy_results:
