@@ -114,7 +114,7 @@ def matlab_feedback_control_theta(
     measurement_size,
     phi_grid,
     *,
-    visibility=0.996,
+    visibility=1.0,
     detection_fidelity=1.0,
 ):
     """Compute the next MATLAB-style feedback control angle."""

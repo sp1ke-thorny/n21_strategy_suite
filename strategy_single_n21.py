@@ -16,7 +16,7 @@ STRATEGY_LABEL = "Single 21-qubit GHZ"
 MEASUREMENT_SIZES = np.array([21], dtype=float)
 CONTROL_PHASES_INITIAL = np.array([0.0], dtype=float)
 DELTA_PHI_TARGET = 0.7
-DELTA_PHI_SCAN = np.linspace(1e-3, 5.0, 801)
+DELTA_PHI_SCAN = np.linspace(1e-3, 5.0, 1201)
 
 
 def main():
@@ -30,8 +30,8 @@ def main():
         num_points_final=3001,
         learning_rate=0.24,
         gradient_epsilon=1e-3,
-        n_iterations=40,
-        n_restarts=3,
+        n_iterations=120,
+        n_restarts=10,
         restart_noise=0.10,
         random_seed=7,
     )
